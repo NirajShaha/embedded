@@ -32,6 +32,8 @@ import { listTestCases } from "@/lib/api";
 import type { ExecutionCase, ExecutionRun } from "@/lib/execution";
 import {
   DEFAULT_VECTOR_CONFIG,
+  entryForRunCase,
+  getTestManifest,
   pauseCase,
   resumeCase,
   startCase,
@@ -39,6 +41,7 @@ import {
   stopCase,
   stopTrace,
   testConnection,
+  type ManifestEntry,
   type VectorConfig,
 } from "@/lib/script-run";
 import { useScriptStream, type FeedLine } from "@/hooks/use-script-stream";
@@ -367,6 +370,21 @@ export function ScriptRunDashboard({
   const traceState = dummyMode ? ("running" as const) : stream.traceState;
   const showingFrozenDummy = !dummyMode && dummy.hasData;
 
+  // Manifest (Option A): per-test extra params + order/recon badges.
+  const { data: manifest } = useQuery({
+    queryKey: ["test-manifest"],
+    queryFn: getTestManifest,
+    staleTime: 60_000,
+  });
+  const entries = manifest?.entries ?? [];
+  const [extraParams, setExtraParams] = React.useState<Record<string, string>>({});
+  const [warnings, setWarnings] = React.useState<Record<number, string>>({});
+
+  const orderedCases = React.useMemo(() => {
+    const rank = (c: ExecutionCase) =>
+      entryForRunCase(entries, c.test_case_id, c.test_case_name)?.order ?? 999;
+    return [...cases].sort((a, b) => rank(a) - rank(b));
+  }, [cases, entries]);
   const [config, setConfig] = React.useState<VectorConfig>(DEFAULT_VECTOR_CONFIG);
   const [manualMessage, setManualMessage] = React.useState("");
   const [sourceId, setSourceId] = React.useState("");
@@ -481,18 +499,28 @@ export function ScriptRunDashboard({
       return next;
     });
 
-  const onStartCase = (runCase: ExecutionCase) => {
+  const onStartCase = (runCase: ExecutionCase, entry?: ManifestEntry) => {
     if (dummyMode) {
       toast.info("Dummy mode is simulating this case — stop dummy to run hardware");
       return;
     }
     return guard(`case-${runCase.id}`, async () => {
-      await startCase(runId, runCase.id, {
+      const params: Record<string, string> = {};
+      for (const p of entry?.params ?? []) {
+        const v = (extraParams[`${runCase.id}:${p.key}`] ?? "").trim();
+        if (v) params[p.key] = v;
+      }
+      const result = await startCase(runId, runCase.id, {
         config,
         sourceId,
         destinationId,
         manualMessage,
+        extraParams: params,
       });
+      if (result.dependency_warning) {
+        setWarnings((prev) => ({ ...prev, [runCase.id]: result.dependency_warning! }));
+        toast.warning("Recon step pending — running anyway (manual mode)");
+      }
       toast.success(`Started: ${runCase.test_case_name ?? `case ${runCase.id}`}`);
     });
   };
@@ -741,7 +769,14 @@ export function ScriptRunDashboard({
             No test cases in this category.
           </p>
         ) : (
-          visibleCases.map((runCase) => {
+          [...visibleCases]
+            .sort(
+              (a, b) =>
+                (entryForRunCase(entries, a.test_case_id, a.test_case_name)?.order ?? 999) -
+                (entryForRunCase(entries, b.test_case_id, b.test_case_name)?.order ?? 999),
+            )
+            .map((runCase) => {
+            const entry = entryForRunCase(entries, runCase.test_case_id, runCase.test_case_name);
             const realProc = stream.caseStates[runCase.id];
             const proc =
               dummyMode && runCase.id === dummyCaseId
@@ -758,8 +793,9 @@ export function ScriptRunDashboard({
             return (
               <div
                 key={runCase.id}
-                className="flex shrink-0 items-center gap-2 "
+                className="flex shrink-0 flex-col gap-1.5 rounded-md border border-border/40 p-2"
               >
+                <div className="flex shrink-0 items-center gap-2">
                 <input
                   type="checkbox"
                   checked={isChecked}
@@ -770,6 +806,22 @@ export function ScriptRunDashboard({
                 <p className="w-36 shrink-0 truncate text-xs font-medium">
                   {runCase.test_case_name ?? `Case ${runCase.id}`}
                 </p>
+                {entry && (
+                  <span className="flex shrink-0 items-center gap-1">
+                    <Badge
+                      variant="outline"
+                      className="h-4 px-1 text-[10px]"
+                      title={`${entry.folder}/${entry.script}`}
+                    >
+                      #{entry.order}
+                    </Badge>
+                    {entry.phase === "recon" && (
+                      <Badge className="h-4 bg-amber-500/15 px-1 text-[10px] font-normal text-amber-600">
+                        recon
+                      </Badge>
+                    )}
+                  </span>
+                )}
                 <StatusBadge status={runCase.status} proc={proc?.state} />
 
                 <div className="ml-auto flex shrink-0 items-center gap-1">
@@ -787,7 +839,7 @@ export function ScriptRunDashboard({
                     <Button
                       size="icon-xs"
                       onClick={() =>
-                        isPaused ? onResumeCase(runCase) : onStartCase(runCase)
+                        isPaused ? onResumeCase(runCase) : onStartCase(runCase, entry)
                       }
                       disabled={rowBusy || (!isActive && !isChecked)}
                       aria-label={isPaused ? "Resume" : "Start"}
@@ -809,6 +861,28 @@ export function ScriptRunDashboard({
                     <Square className="size-3" />
                   </Button>
                 </div>
+                </div>
+                {warnings[runCase.id] && (
+                  <p className="text-[11px] text-amber-600">{warnings[runCase.id]}</p>
+                )}
+                {entry && entry.params.length > 0 && (
+                  <div className="grid grid-cols-2 gap-1.5 border-t border-border/40 pt-1.5">
+                    {entry.params.map((p) => (
+                      <LabeledInput
+                        key={p.key}
+                        label={p.label}
+                        value={extraParams[`${runCase.id}:${p.key}`] ?? ""}
+                        onChange={(v) =>
+                          setExtraParams((prev) => ({
+                            ...prev,
+                            [`${runCase.id}:${p.key}`]: v,
+                          }))
+                        }
+                        placeholder={p.default}
+                      />
+                    ))}
+                  </div>
+                )}
               </div>
             );
           })

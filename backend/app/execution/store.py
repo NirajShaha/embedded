@@ -153,9 +153,22 @@ def serialize_case(row: dict[str, Any]) -> dict[str, Any]:
             int(row["duration_ms"]) if row["duration_ms"] is not None else None
         ),
         "error": row.get("error"),
+        "artifacts": _parse_artifacts(row.get("artifacts")),
         "fault_start_seq": int(fault_start) if fault_start is not None else None,
         "fault_end_seq": int(fault_end) if fault_end is not None else None,
     }
+
+
+def _parse_artifacts(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return value
+    try:
+        parsed = json.loads(value) if isinstance(value, (str, bytes)) else None
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
 
 
 def build_summary(run: dict[str, Any], cases: list[dict[str, Any]]) -> dict[str, Any]:

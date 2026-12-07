@@ -110,8 +110,9 @@ export async function startCase(
     sourceId?: string;
     destinationId?: string;
     manualMessage?: string;
+    extraParams?: Record<string, string>;
   },
-): Promise<{ case: ExecutionCase }> {
+): Promise<{ case: ExecutionCase; dependency_warning?: string }> {
   return authedFetch(`/executions/${runId}/cases/${caseId}/start`, {
     method: "POST",
     body: JSON.stringify({
@@ -119,6 +120,7 @@ export async function startCase(
       source_id: payload.sourceId || null,
       destination_id: payload.destinationId || null,
       manual_message: payload.manualMessage || null,
+      extra_params: payload.extraParams ?? null,
     }),
   });
 }
@@ -139,6 +141,57 @@ export async function stopCase(runId: number, caseId: number) {
   return authedFetch(`/executions/${runId}/cases/${caseId}/stop`, {
     method: "POST",
   });
+}
+
+export interface ManifestParam {
+  key: string;
+  env: string;
+  type: string;
+  default: string;
+  label: string;
+}
+
+export interface ManifestEntry {
+  key: string;
+  case_names: string[];
+  test_case_ids?: number[];
+  category: string;
+  folder: string;
+  script: string;
+  order: number;
+  phase: string;
+  requires: string[];
+  provides: string[];
+  params: ManifestParam[];
+}
+
+export async function getTestManifest(): Promise<{ entries: ManifestEntry[] }> {
+  return authedFetch("/executions/test-manifest");
+}
+
+export function entryForCaseName(
+  entries: ManifestEntry[],
+  name: string | undefined | null,
+): ManifestEntry | undefined {
+  if (!name) return undefined;
+  const needle = name.trim().toLowerCase();
+  return entries.find((e) =>
+    e.case_names.some(
+      (n) => n.toLowerCase() === needle || n.toLowerCase().includes(needle) || needle.includes(n.toLowerCase()),
+    ),
+  );
+}
+
+export function entryForRunCase(
+  entries: ManifestEntry[],
+  testCaseId: number | undefined | null,
+  name: string | undefined | null,
+): ManifestEntry | undefined {
+  if (typeof testCaseId === "number") {
+    const byId = entries.find((e) => (e.test_case_ids ?? []).includes(testCaseId));
+    if (byId) return byId;
+  }
+  return entryForCaseName(entries, name);
 }
 
 export function scriptStreamUrl(runId: number): string {

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -37,11 +38,19 @@ try:  # optional, only needed for pause/resume
 except Exception:  # pragma: no cover - psutil is optional
     psutil = None  # type: ignore[assignment]
 
+from app.execution.test_manifest import MANIFEST, entry_for_case_id, entry_for_case_name
 from app.prisma_client import db
 
 
 # Repo-root/TTL_CANoe (this file lives at backend/app/execution/script_runtime.py)
 SCRIPTS_DIR = Path(__file__).resolve().parents[3] / "TTL_CANoe"
+# APP_RECON_V01 holds the 12 per-test folders, each with its own main script
+# plus local helpers (ASC_Logger.py copies).
+SCRIPTS_ROOT = Path(__file__).resolve().parents[3] / "APP_RECON_V01"
+
+# Machine-readable artifact lines printed by scripts with flush=True, e.g.
+#   UDS_ARTIFACT discovered_pairs=0x471:0x479,0x472:0x47A
+ARTIFACT_RE = re.compile(r"^UDS_ARTIFACT\s+(\w+)=(.+)$")
 
 # How many recent frames to keep per run for replay when a dashboard connects.
 RING_SIZE = 500
@@ -49,8 +58,8 @@ RING_SIZE = 500
 QUEUE_SIZE = 2000
 
 
-# Map a test case (by its normalised name) to the script that runs it. New
-# UDS scripts slot in here once they read their Vector config from can_env.
+# Map a test case (by its normalised name) to the script that runs it.
+# Legacy single-script entry kept as fallback until migration completes.
 SCRIPT_BY_NAME: dict[str, str] = {
     "find all uds interfaces": "diagnostic_id_scanner.py",
 }
@@ -59,7 +68,32 @@ SCRIPT_BY_NAME: dict[str, str] = {
 def script_for_case_name(name: str | None) -> str | None:
     if not name:
         return None
+    entry = entry_for_case_name(name)
+    if entry is not None:
+        return f"{entry['folder']}/{entry['script']}"
     return SCRIPT_BY_NAME.get(name.strip().lower())
+
+
+def script_for_case(
+    test_case_id: int | None, name: str | None
+) -> tuple[str | None, dict | None]:
+    """Resolve script + manifest entry, preferring exact DB id so same-named
+    LIN/FlexRay/DoIP rows never match the UDS_CAN manifest."""
+    entry = entry_for_case_id(test_case_id, name)
+    if entry is not None:
+        return f"{entry['folder']}/{entry['script']}", entry
+    if not name:
+        return None, None
+    legacy = SCRIPT_BY_NAME.get(name.strip().lower())
+    return legacy, None
+
+
+def entry_key_for_script(script: str) -> str | None:
+    """Return manifest key for a resolved script path (folder/file or legacy)."""
+    for entry in MANIFEST:
+        if script == f"{entry['folder']}/{entry['script']}":
+            return entry["key"]
+    return None
 
 
 def _iso_now() -> str:
@@ -184,17 +218,30 @@ class ScriptProcessManager:
         env_overrides: dict[str, str],
         case_id: Optional[int] = None,
     ) -> ManagedProcess:
-        script_path = SCRIPTS_DIR / script
+        # Manifest scripts live in APP_RECON_V01/<folder>/<script>; the legacy
+        # single script lives in TTL_CANoe/<script>.
+        if "/" in script:
+            base_dir = SCRIPTS_ROOT
+        else:
+            base_dir = SCRIPTS_DIR
+        script_path = base_dir / script
         if not script_path.is_file():
             raise FileNotFoundError(f"Script not found: {script}")
 
         env = os.environ.copy()
         env.update(env_overrides)
         env["PYTHONUNBUFFERED"] = "1"
+        # Lets APP_RECON scripts `import can_env` from TTL_CANoe without copies.
+        env["UDS_COMMON_DIR"] = str(SCRIPTS_DIR)
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = (
+            f"{SCRIPTS_DIR}{os.pathsep}{existing_pp}" if existing_pp else str(SCRIPTS_DIR)
+        )
 
         popen = subprocess.Popen(
             [sys.executable, "-u", str(script_path)],
-            cwd=str(SCRIPTS_DIR),
+            cwd=str(script_path.parent),
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -233,16 +280,25 @@ class ScriptProcessManager:
         try:
             if stdout is not None:
                 for line in stdout:
+                    text = line.rstrip("\n")
                     self._emit_threadsafe(
                         proc.run_id,
                         {
                             "type": "output",
                             "scope": proc.scope,
                             "case_id": proc.case_id,
-                            "line": line.rstrip("\n"),
+                            "line": text,
                             "ts": _iso_now(),
                         },
                     )
+                    if proc.scope == "case" and proc.case_id is not None:
+                        match = ARTIFACT_RE.match(text.strip())
+                        if match:
+                            self._schedule(
+                                self._store_artifact(
+                                    proc.case_id, match.group(1), match.group(2)
+                                )
+                            )
         except Exception:
             pass
         finally:
@@ -304,6 +360,18 @@ class ScriptProcessManager:
             "UPDATE `test_run_cases` SET `status` = 'skipped', "
             "`finished_at` = UTC_TIMESTAMP(6), `error` = 'stopped by user' "
             "WHERE `id` = ? AND `status` = 'running'",
+            case_id,
+        )
+
+    async def _store_artifact(self, case_id: int, key: str, value: str) -> None:
+        safe_key = "".join(c if (c.isalnum() or c in "_-") else "_" for c in key)[:64]
+        if not safe_key:
+            return
+        await db.execute_raw(
+            "UPDATE `test_run_cases` SET `artifacts` = JSON_SET("
+            "COALESCE(`artifacts`, JSON_OBJECT()), ?, ?) WHERE `id` = ?",
+            f"$.{safe_key}",
+            value[:4000],
             case_id,
         )
 

@@ -117,12 +117,12 @@ app.include_router(
 )
 
 app.include_router(
-    executions.router,
+    script_executions.router,
     prefix=api_prefix,
 )
 
 app.include_router(
-    script_executions.router,
+    executions.router,
     prefix=api_prefix,
 )
 
