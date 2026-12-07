@@ -16,11 +16,13 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.auth import get_current_user
 from app.execution.script_runtime import (
+    entry_key_for_script,
     manager,
-    script_for_case_name,
+    script_for_case,
     test_connection,
 )
 from app.execution.settings import MAX_CASES_PER_RUN
+from app.execution.test_manifest import MANIFEST, order_warning
 from app.execution.store import (
     fetch_case,
     fetch_run,
@@ -57,6 +59,64 @@ class CaseStartPayload(BaseModel):
     source_id: str | None = None
     destination_id: str | None = None
     manual_message: str | None = None
+    extra_params: dict[str, str] | None = None
+
+
+def _parse_param_value(param: dict, raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    kind = param.get("type", "str")
+    if kind == "hex":
+        cleaned = text.lower().removeprefix("0x")
+        try:
+            return f"0x{int(cleaned, 16):X}"
+        except ValueError:
+            raise ValueError(f"Invalid hex for {param.get('label', param.get('key'))}: {raw}")
+    if kind == "float":
+        try:
+            return str(float(text))
+        except ValueError:
+            raise ValueError(f"Invalid number for {param.get('label', param.get('key'))}: {raw}")
+    if kind == "bool":
+        low = text.lower()
+        if low in ("1", "true", "yes", "y", "on"):
+            return "1"
+        if low in ("0", "false", "no", "n", "off"):
+            return "0"
+        raise ValueError(f"Invalid yes/no for {param.get('label', param.get('key'))}: {raw}")
+    return text
+
+
+def _build_env(entry: dict | None, payload: CaseStartPayload) -> dict[str, str]:
+    env = _vector_env(payload.config)
+    source = _parse_can_id(payload.source_id)
+    destination = _parse_can_id(payload.destination_id)
+    if source is not None:
+        env["UDS_SOURCE_ID"] = f"0x{source:X}"
+        env["UDS_SCAN_START"] = f"0x{source:X}"
+    if destination is not None:
+        env["UDS_DEST_ID"] = f"0x{destination:X}"
+        env["UDS_SCAN_END"] = f"0x{destination:X}"
+    if payload.manual_message and payload.manual_message.strip():
+        env["UDS_MANUAL_MSG"] = payload.manual_message.strip()
+    if entry is not None and payload.extra_params:
+        by_key = {p["key"]: p for p in entry.get("params", [])}
+        for key, raw in payload.extra_params.items():
+            param = by_key.get(key)
+            if param is None:
+                raise ValueError(f"Unknown parameter for this test: {key}")
+            value = _parse_param_value(param, raw)
+            if value is not None:
+                env[param["env"]] = value
+    return env
+
+
+@router.get("/test-manifest")
+async def get_test_manifest(_user=Depends(get_current_user)):
+    return {"entries": MANIFEST}
 
 
 def _vector_env(config: VectorConfig) -> dict[str, str]:
@@ -201,27 +261,42 @@ async def start_case(
         raise HTTPException(status_code=404, detail="Case not found for this run")
 
     name = case.get("test_case_name")
-    script = script_for_case_name(name)
+    raw_tcid = case.get("test_case_id")
+    try:
+        tcid = int(raw_tcid) if raw_tcid is not None else None
+    except (TypeError, ValueError):
+        tcid = None
+    script, entry = script_for_case(tcid, name)
     if script is None:
         raise HTTPException(
             status_code=422,
             detail=(
                 f'No script is wired for "{name}" yet. '
-                '"Find all UDS interfaces" is supported.'
+                "Wire it in test_manifest.py."
             ),
         )
 
-    env = _vector_env(payload.config)
-    source = _parse_can_id(payload.source_id)
-    destination = _parse_can_id(payload.destination_id)
-    if source is not None:
-        env["UDS_SOURCE_ID"] = f"0x{source:X}"
-        env["UDS_SCAN_START"] = f"0x{source:X}"
-    if destination is not None:
-        env["UDS_DEST_ID"] = f"0x{destination:X}"
-        env["UDS_SCAN_END"] = f"0x{destination:X}"
-    if payload.manual_message and payload.manual_message.strip():
-        env["UDS_MANUAL_MSG"] = payload.manual_message.strip()
+    # Advisory recon ordering: 1-2-3 first. Warn, don't block (manual phase).
+    dependency_warning: str | None = None
+    if entry is not None and entry.get("requires"):
+        cases = await fetch_run_cases(run_id)
+        passed_keys: set[str] = set()
+        for other in cases:
+            if str(other.get("status", "")).lower() == "passed":
+                other_raw = other.get("test_case_id")
+                try:
+                    other_tcid = int(other_raw) if other_raw is not None else None
+                except (TypeError, ValueError):
+                    other_tcid = None
+                _, other_entry = script_for_case(other_tcid, other.get("test_case_name"))
+                if other_entry is not None:
+                    passed_keys.add(other_entry["key"])
+        dependency_warning = order_warning(entry, passed_keys)
+
+    try:
+        env = _build_env(entry, payload)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error))
 
     try:
         await manager.start_case(
@@ -231,7 +306,10 @@ async def start_case(
         raise HTTPException(status_code=409, detail=str(error))
     refreshed = await fetch_case(case_id)
     assert refreshed is not None
-    return {"case": serialize_case(refreshed)}
+    out = {"case": serialize_case(refreshed)}
+    if dependency_warning:
+        out["dependency_warning"] = dependency_warning
+    return out
 
 
 @router.post("/{run_id}/cases/{case_id}/pause")

@@ -124,3 +124,11 @@ async def ensure_execution_tables() -> None:
     """Create the execution-engine tables if they are missing. Idempotent."""
     for statement in _DDL:
         await db.execute_raw(statement)
+    # Additive column for per-case machine-readable recon artifacts
+    # (e.g. discovered_pairs from UDS_ID_Discovery). Safe on every boot.
+    try:
+        cols: list[dict] = await db.query_raw("SHOW COLUMNS FROM `test_run_cases` LIKE 'artifacts'")
+        if not cols:
+            await db.execute_raw("ALTER TABLE `test_run_cases` ADD COLUMN `artifacts` JSON NULL")
+    except Exception:
+        pass

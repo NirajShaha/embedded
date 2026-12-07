@@ -32,6 +32,23 @@ def _int(name: str, default: int) -> int:
         return default
 
 
+def _float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _str(name: str, default: str) -> str:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    return raw
+
+
 def channel() -> object:
     """Vector channels are integers; other interfaces may use a string."""
     raw = os.environ.get("CAN_CHANNEL")
@@ -83,3 +100,23 @@ def request_bytes(default: str = "02 10 03 00 00 00 00 00") -> list:
         except ValueError:
             continue
     return out or [0x02, 0x10, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00]
+
+
+def get_hex(name: str, default: int) -> int:
+    return _int(name, default)
+
+
+def get_int(name: str, default: int) -> int:
+    return _int(name, default)
+
+
+def get_float(name: str, default: float) -> float:
+    return _float(name, default)
+
+
+def get_str(name: str, default: str) -> str:
+    return _str(name, default)
+
+
+def get_bool(name: str, default: bool) -> bool:
+    return _bool(name, default)
